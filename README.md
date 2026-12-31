@@ -47,6 +47,8 @@ Stop the two processes with `kill "$agent_pid" "$relay_pid"` when you're done.
 
 ## Deploy with HTTPS
 
+Each token is optional. If `SOORAKH_AGENT_TOKEN` is unset on the relay, its agent endpoints accept requests without a token. If `SOORAKH_CLIENT_TOKEN` is unset on the relay, `/app/` accepts requests without a token. An explicitly empty value is invalid.
+
 Set `SOORAKH_AGENT_TOKEN` on the relay and agent hosts. Set a separate `SOORAKH_CLIENT_TOKEN` on the relay and client hosts. Each token must be at least 32 characters and use only letters, digits, `-`, or `_`.
 
 Start the relay with a certificate valid for its public hostname.
