@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -90,8 +91,8 @@ func run(ctx context.Context, args []string) error {
 		if err := routes.validate(); err != nil {
 			return err
 		}
-		if options.NArg() != 1 || *workers < 1 || *workers > maxConcurrency {
-			return fmt.Errorf("provide one relay URL and a concurrency from 1 to %d", maxConcurrency)
+		if options.NArg() != 1 || *workers < 1 {
+			return errors.New("provide one relay URL and a concurrency of at least 1")
 		}
 		relayURL, err := parseOrigin(options.Arg(0))
 		if err != nil {
@@ -119,6 +120,7 @@ func run(ctx context.Context, args []string) error {
 		return a.run(ctx, *workers)
 	case "relay":
 		appPrefix := options.String("app-prefix", defaultAppPrefix, "public forwarding path prefix")
+		queueCapacity := options.Int("queue-capacity", defaultQueueCapacity, "maximum requests awaiting dispatch to an agent worker")
 		address := options.String("listen", "127.0.0.1", "listen address")
 		port := options.Int("port", 8080, "listen port")
 		cert := options.String("cert", "", "HTTPS certificate chain in PEM format")
@@ -131,6 +133,9 @@ func run(ctx context.Context, args []string) error {
 		}
 		if err := validateAppPrefix(*appPrefix, routes.prefix); err != nil {
 			return err
+		}
+		if *queueCapacity < 1 {
+			return errors.New("--queue-capacity must be at least 1")
 		}
 		if options.NArg() != 0 || *port < 1 || *port > 65535 || (*cert == "") != (*key == "") {
 			return errors.New("provide a valid port and use --cert and --key together")
@@ -145,14 +150,20 @@ func run(ctx context.Context, args []string) error {
 		}
 		server := &http.Server{
 			Addr:              net.JoinHostPort(*address, strconv.Itoa(*port)),
-			Handler:           newRelay(agentToken, clientToken, cipher, *appPrefix, routes),
+			Handler:           newRelay(agentToken, clientToken, cipher, *appPrefix, routes, *queueCapacity),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    128 << 10,
 			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
 			BaseContext:       func(net.Listener) context.Context { return ctx },
 		}
-		return serve(ctx, server, *cert, *key)
+		slog.Info("relay starting", "listen", server.Addr, "tls", *cert != "",
+			"encrypted", cipher != nil, "agent_auth", agentToken != "", "client_auth", clientToken != "")
+		if err := serve(ctx, server, *cert, *key); err != nil {
+			return fmt.Errorf("relay: %w", err)
+		}
+		slog.Info("relay stopped")
+		return nil
 	default:
 		return fmt.Errorf("unknown role %q; use agent or relay", role)
 	}
@@ -191,10 +202,11 @@ func serve(ctx context.Context, server *http.Server, cert, key string) error {
 }
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, err)
+		slog.Error("soorakh failed", "error", err)
 		os.Exit(1)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"time"
 )
 
+const defaultQueueCapacity = 64
+
 type relay struct {
 	routes      controlRoutes
 	appPrefix   string
@@ -23,7 +26,7 @@ type relay struct {
 	agentToken  string
 	clientToken string
 	waiting     chan *relayJob
-	slots       chan struct{}
+	queueSlots  chan struct{}
 	jobs        sync.Map
 }
 
@@ -41,11 +44,12 @@ type relayReply struct {
 	finished chan bool
 }
 
-func newRelay(agentToken, clientToken string, cipher *channelCipher, appPrefix string, routes controlRoutes) *relay {
+func newRelay(agentToken, clientToken string, cipher *channelCipher, appPrefix string, routes controlRoutes, queueCapacity int) *relay {
 	return &relay{
 		routes: routes, appPrefix: appPrefix,
 		cipher: cipher, agentToken: agentToken, clientToken: clientToken,
-		waiting: make(chan *relayJob), slots: make(chan struct{}, maxConcurrency),
+		waiting:    make(chan *relayJob),
+		queueSlots: make(chan struct{}, queueCapacity),
 	}
 }
 
@@ -64,6 +68,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Set(versionHeader, wireVersion)
 	if !authorized(req, r.agentToken) {
+		slog.Warn("relay rejected agent", "status", http.StatusUnauthorized, "reason", "invalid_token")
 		http.Error(w, "Invalid relay token", http.StatusUnauthorized)
 		return
 	}
@@ -72,6 +77,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		mode = cryptoVersion
 	}
 	if req.Header.Get(versionHeader) != wireVersion || req.Header.Get(cryptoHeader) != mode {
+		slog.Warn("relay rejected agent", "status", http.StatusConflict, "reason", "protocol_or_encryption_mismatch")
 		http.Error(w, "Agent protocol or encryption mode does not match the relay", http.StatusConflict)
 		return
 	}
@@ -88,44 +94,69 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *relay) proxy(w http.ResponseWriter, req *http.Request) {
+	start := time.Now()
+	var id string
+	var queueTime time.Duration
+	status, outcome, streaming := 0, "cancelled", false
+	defer func() {
+		level := slog.LevelInfo
+		if outcome != "completed" || status >= 500 {
+			level = slog.LevelWarn
+		}
+		slog.Log(req.Context(), level, "relay request", "request_id", id, "method", req.Method,
+			"status", status, "outcome", outcome, "stream", streaming,
+			"duration_ms", time.Since(start).Milliseconds(), "queue_ms", queueTime.Milliseconds())
+	}()
+	reject := func(code int, reason, message string) {
+		status, outcome = code, reason
+		http.Error(w, message, code)
+	}
 	if !authorized(req, r.clientToken) {
-		http.Error(w, "Invalid relay token", http.StatusUnauthorized)
+		reject(http.StatusUnauthorized, "invalid_token", "Invalid relay token")
 		return
 	}
 	if req.Method == http.MethodConnect || req.Header.Get("Upgrade") != "" {
-		http.Error(w, "HTTP upgrades are unavailable", http.StatusNotImplemented)
+		reject(http.StatusNotImplemented, "unsupported_upgrade", "HTTP upgrades are unavailable")
 		return
 	}
-	select {
-	case r.slots <- struct{}{}:
-		defer func() { <-r.slots }()
-	default:
-		http.Error(w, "Relay is busy", http.StatusServiceUnavailable)
-		return
-	}
-
 	control := http.NewResponseController(w)
+	select {
+	case r.queueSlots <- struct{}{}:
+	default:
+		if req.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+			_ = control.EnableFullDuplex()
+		}
+		reject(http.StatusServiceUnavailable, "queue_full", "Relay queue is full")
+		return
+	}
+	slotHeld := true
+	defer func() {
+		if slotHeld {
+			<-r.queueSlots
+		}
+	}()
 	_ = control.SetReadDeadline(time.Now().Add(10 * time.Second))
 	body, err := readBounded(req.Body, maxBody)
 	_ = control.SetReadDeadline(time.Time{})
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			reject(http.StatusRequestEntityTooLarge, "body_too_large", "Request body too large")
 		} else {
-			http.Error(w, "Could not read request body", http.StatusRequestTimeout)
+			reject(http.StatusRequestTimeout, "body_read_failed", "Could not read request body")
 		}
 		return
 	}
 	var identifier [16]byte
 	rand.Read(identifier[:])
-	id := hex.EncodeToString(identifier[:])
+	id = hex.EncodeToString(identifier[:])
 	packet, err := encodePacket(requestMetadata{
 		ID: id, Method: req.Method, Target: req.RequestURI[len(r.appPrefix):],
 		Header: forwardHeaders(req.Header, false),
 	}, body)
 	if err != nil {
-		http.Error(w, "Request headers too large", http.StatusRequestHeaderFieldsTooLarge)
+		reject(http.StatusRequestHeaderFieldsTooLarge, "headers_too_large", "Request headers too large")
 		return
 	}
 
@@ -137,10 +168,15 @@ func (r *relay) proxy(w http.ResponseWriter, req *http.Request) {
 	timer := time.NewTimer(queueTimeout)
 	defer timer.Stop()
 	deadline := time.Now().Add(responseTimeout)
+	queued := time.Now()
 	select {
 	case r.waiting <- job:
+		<-r.queueSlots
+		slotHeld = false
+		queueTime = time.Since(queued)
 	case <-timer.C:
-		http.Error(w, "No worker became available on the agent", http.StatusServiceUnavailable)
+		queueTime = time.Since(queued)
+		reject(http.StatusServiceUnavailable, "no_agent_worker", "No worker became available on the agent")
 		return
 	case <-jobCtx.Done():
 		return
@@ -150,18 +186,24 @@ func (r *relay) proxy(w http.ResponseWriter, req *http.Request) {
 	select {
 	case reply = <-job.reply:
 	case <-timer.C:
-		http.Error(w, "No response from the agent before the deadline", http.StatusGatewayTimeout)
+		reject(http.StatusGatewayTimeout, "agent_response_timeout", "No response from the agent before the deadline")
 		return
 	case <-jobCtx.Done():
 		return
 	}
 	copyHeaders(w.Header(), forwardHeaders(reply.metadata.Header, req.Method == http.MethodHead))
-	if reply.stream == nil {
-		w.WriteHeader(reply.metadata.Status)
-		_, _ = w.Write(reply.body)
+	status, outcome, streaming = reply.metadata.Status, "completed", reply.stream != nil
+	if !streaming {
+		w.WriteHeader(status)
+		if _, err := w.Write(reply.body); err != nil {
+			outcome = "client_write_failed"
+		}
 		return
 	}
-	streamToClient(w, reply)
+	if failure := streamToClient(w, reply); failure != "" {
+		outcome = failure
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (r *relay) poll(w http.ResponseWriter, req *http.Request) {
@@ -175,6 +217,7 @@ func (r *relay) poll(w http.ResponseWriter, req *http.Request) {
 			challenge, err = r.cipher.open(proof, []byte(pollProof))
 		}
 		if err != nil || len(challenge) != 32 {
+			slog.Warn("relay rejected agent", "status", http.StatusForbidden, "reason", "invalid_encryption_proof")
 			http.Error(w, "Invalid agent encryption proof", http.StatusForbidden)
 			return
 		}
@@ -197,7 +240,9 @@ func (r *relay) poll(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_ = control.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, _ = w.Write(r.cipher.seal(packet, append([]byte(pollReply), challenge...)))
+	if _, err := w.Write(r.cipher.seal(packet, append([]byte(pollReply), challenge...))); err != nil {
+		slog.Warn("relay poll reply write failed", "has_job", len(packet) != 0)
+	}
 }
 
 func (r *relay) upload(w http.ResponseWriter, req *http.Request, id string, streaming bool) {
@@ -205,6 +250,10 @@ func (r *relay) upload(w http.ResponseWriter, req *http.Request, id string, stre
 	if !exists {
 		closeUpload(w, req, http.StatusGone)
 		return
+	}
+	reject := func(status int, reason string) {
+		slog.Warn("relay rejected upload", "request_id", id, "status", status, "stream", streaming, "reason", reason)
+		closeUpload(w, req, status)
 	}
 	job := value.(*relayJob)
 	control := http.NewResponseController(w)
@@ -231,13 +280,13 @@ func (r *relay) upload(w http.ResponseWriter, req *http.Request, id string, stre
 		err = decodeMetadata(reader, &reply.metadata)
 	}
 	if err != nil || reply.metadata.Status < 200 || reply.metadata.Status > 599 {
-		closeUpload(w, req, http.StatusBadRequest)
+		reject(http.StatusBadRequest, "invalid_response_packet")
 		return
 	}
 	if streaming {
 		mediaType, _, _ := mime.ParseMediaType(reply.metadata.Header.Get("Content-Type"))
 		if mediaType != "text/event-stream" || !supportsStream(reply.metadata.Status) {
-			closeUpload(w, req, http.StatusBadRequest)
+			reject(http.StatusBadRequest, "invalid_stream_metadata")
 			return
 		}
 		reply.stream = reader
@@ -246,18 +295,18 @@ func (r *relay) upload(w http.ResponseWriter, req *http.Request, id string, stre
 	} else {
 		reply.body, err = readBounded(reader, maxBody)
 		if err != nil {
-			closeUpload(w, req, http.StatusBadRequest)
+			reject(http.StatusBadRequest, "response_body_read_failed")
 			return
 		}
 		_ = control.SetReadDeadline(time.Time{})
 	}
 	if !job.accepted.CompareAndSwap(false, true) {
-		closeUpload(w, req, http.StatusGone)
+		reject(http.StatusGone, "duplicate_result")
 		return
 	}
 	select {
 	case <-job.done:
-		closeUpload(w, req, http.StatusGone)
+		reject(http.StatusGone, "request_ended")
 		return
 	default:
 		job.reply <- reply
@@ -303,7 +352,7 @@ func supportsStream(status int) bool {
 	return status >= 200 && status < 300 && status != http.StatusNoContent && status != http.StatusResetContent
 }
 
-func streamToClient(w http.ResponseWriter, reply relayReply) {
+func streamToClient(w http.ResponseWriter, reply relayReply) string {
 	complete := false
 	defer func() { reply.finished <- complete }()
 	control := http.NewResponseController(w)
@@ -314,7 +363,7 @@ func streamToClient(w http.ResponseWriter, reply relayReply) {
 	_ = control.SetWriteDeadline(time.Now().Add(streamIdle))
 	w.WriteHeader(reply.metadata.Status)
 	if err := control.Flush(); err != nil {
-		panic(http.ErrAbortHandler)
+		return "client_flush_failed"
 	}
 	data := make([]byte, streamChunkSize)
 	for {
@@ -322,19 +371,19 @@ func streamToClient(w http.ResponseWriter, reply relayReply) {
 		if n > 0 {
 			_ = control.SetWriteDeadline(time.Now().Add(streamIdle))
 			if _, writeErr := w.Write(data[:n]); writeErr != nil {
-				panic(http.ErrAbortHandler)
+				return "client_write_failed"
 			}
 			if flushErr := control.Flush(); flushErr != nil {
-				panic(http.ErrAbortHandler)
+				return "client_flush_failed"
 			}
 		}
 		if err == io.EOF {
 			complete = true
 			_ = control.SetWriteDeadline(time.Time{})
-			return
+			return ""
 		}
 		if err != nil {
-			panic(http.ErrAbortHandler)
+			return "stream_read_failed"
 		}
 	}
 }

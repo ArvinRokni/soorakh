@@ -95,10 +95,11 @@ kill "$agent_pid" "$relay_pid"
 | All | `-h`, `--help` | | Prints general usage before a command or command-specific help after `agent` or `relay`. |
 | `agent` | `RELAY_URL` | Required | Relay origin, for example `https://relay.example.com:8443`. An HTTP(S) origin accepts a hostname or IP and optional port and trailing slash. Paths, credentials, query strings and fragments are invalid. |
 | `agent` | `--backend URL` | `http://127.0.0.1:8080` | Origin of the service to forward requests to. Uses the same HTTP(S) origin rules as `RELAY_URL`. |
-| `agent` | `--concurrency N` | `8` | Maximum number of requests the agent handles concurrently. Accepts integers from `1` through `32`. |
+| `agent` | `--concurrency N` | `8` | Maximum number of requests the agent handles concurrently. Accepts positive integers. |
 | `agent` | `--relay-ca PEM` | System trust store | Uses the specified PEM certificate file as the agent's trust roots for the relay connection. The URL must use HTTPS, and the certificate must match its hostname or IP. |
 | `relay` | `--listen ADDRESS` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to listen on all IPv4 interfaces. |
 | `relay` | `--port PORT` | `8080` | Listening port. Accepts integers from `1` through `65535`. |
+| `relay` | `--queue-capacity N` | `64` | Maximum number of requests the relay can read or hold while awaiting dispatch to an agent worker. Accepts positive integers. |
 | `relay` | `--cert PEM` | Unset | Path to the PEM certificate chain for HTTPS. Supply it together with `--key`. |
 | `relay` | `--key PEM` | Unset | Path to the PEM private key matching the certificate. Supply it together with `--cert`. |
 
@@ -200,11 +201,19 @@ curl -N https://relay.example.com:8443/app/v1/chat/completions \
 
 If a reverse proxy sits in front of the relay, disable response buffering for `/app/` and request buffering for `/_soorakh/stream/`. Set proxy timeouts to allow long-lived streams.
 
+## Logs and troubleshooting
+
+Both commands write timestamped logs to standard error. Append `2>> relay.log` or `2>> agent.log` to the corresponding command to keep the logs in a file.
+
+To verify the connection, send a request through `/app/` and look for `agent upload accepted` and `relay request` with the same `request_id`. Check the HTTP `status` and the relay's `outcome`. The relay also records total and queue time in milliseconds. A stream uses `stream=true`, and its relay outcome is logged when it ends. A cancelled request may have `status=0` if no headers were sent.
+
+For a relay-generated 503, look for `queue_full` or `no_agent_worker`. For a 502 or 504, match the ID to the agent logs to check for a backend failure or a failed upload. The relay records protocol and authentication rejections, and the agent records its first successful poll. Request paths, query strings, headers, bodies, token values, and key contents are omitted.
+
 ## Limits
 
 - Request bodies and ordinary response bodies are limited to 1 MiB each. Successful `text/event-stream` responses are streamed.
-- The agent defaults to 8 concurrent requests and accepts `--concurrency` values from 1 to 32. A relay accepts up to 32 concurrent requests.
-- The relay returns `503` if no agent worker picks up the request within 2 seconds. A request has up to 35 seconds from entering the queue for a response to start. An active stream may be idle for up to 120 seconds.
+- The agent defaults to 8 concurrent requests. Set `--concurrency` to any positive integer to change the worker count.
+- The relay reserves a queue slot before reading the request body. A full queue returns `503` immediately. Once the body is read, the relay returns `503` if no agent worker picks up the request within 2 seconds. A response must start within 35 seconds of the body being read. An active stream may be idle for up to 120 seconds.
 - The relay delivers each request at most once. A `504` can still mean that the private service received and processed the request.
 
 ## Tests

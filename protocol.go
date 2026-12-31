@@ -15,7 +15,6 @@ const (
 	maxMetadata     = 64 << 10
 	maxPacket       = maxBody + maxMetadata + 128
 	streamChunkSize = 32 << 10
-	maxConcurrency  = 32
 	defaultWorkers  = 8
 	queueTimeout    = 2 * time.Second
 	responseTimeout = 35 * time.Second

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +36,7 @@ func TestOptionalRelayTokens(t *testing.T) {
 		{"accept client token", testAgentToken, testClientToken, testClientToken, http.StatusUnauthorized, http.StatusNotImplemented},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			handler := newRelay(tc.agentToken, tc.clientToken, nil, defaultAppPrefix, defaultControlRoutes())
+			handler := newRelay(tc.agentToken, tc.clientToken, nil, defaultAppPrefix, defaultControlRoutes(), defaultQueueCapacity)
 			for path, want := range map[string]int{"/_soorakh/unknown": tc.agentStatus, "/app/test": tc.clientStatus} {
 				request := httptest.NewRequest(http.MethodPost, path, nil)
 				request.Header.Set(versionHeader, wireVersion)
@@ -63,7 +65,7 @@ func testCipher(t *testing.T, value byte) *channelCipher {
 
 func testRelay(t *testing.T, cipher *channelCipher) *httptest.Server {
 	t.Helper()
-	server := httptest.NewUnstartedServer(newRelay(testAgentToken, testClientToken, cipher, defaultAppPrefix, defaultControlRoutes()))
+	server := httptest.NewUnstartedServer(newRelay(testAgentToken, testClientToken, cipher, defaultAppPrefix, defaultControlRoutes(), defaultQueueCapacity))
 	if cipher != nil {
 		server.EnableHTTP2 = true
 		server.StartTLS()
@@ -160,7 +162,125 @@ func TestHTTPRelay(t *testing.T) {
 	}
 }
 
+func TestRequestLogs(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	t.Run("exchange", func(t *testing.T) {
+		server := testRelay(t, nil)
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			_, _ = io.WriteString(w, strings.Repeat("x", maxBody+1))
+		}))
+		defer backend.Close()
+		a := testAgent(server, backend.URL, nil)
+		defer a.control.CloseIdleConnections()
+		defer a.local.CloseIdleConnections()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, tc := range []struct {
+			method string
+			status int
+		}{
+			{http.MethodGet, http.StatusCreated},
+			{http.MethodPost, http.StatusBadGateway},
+		} {
+			done := make(chan error, 1)
+			go func() {
+				response, err := clientRequest(ctx, server, tc.method, "/app/private-path?q=secret-query", strings.NewReader("private-payload"))
+				if err != nil {
+					done <- err
+					return
+				}
+				_, err = io.Copy(io.Discard, response.Body)
+				response.Body.Close()
+				if response.StatusCode != tc.status {
+					err = fmt.Errorf("status=%d, want %d", response.StatusCode, tc.status)
+				}
+				done <- err
+			}()
+			if err := a.process(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	logs := output.String()
+	for _, status := range []int{http.StatusCreated, http.StatusBadGateway} {
+		pattern := fmt.Sprintf(`msg="relay request" request_id=([0-9a-f]{32}) method=\w+ status=%d outcome=completed`, status)
+		match := regexp.MustCompile(pattern).FindStringSubmatch(logs)
+		if match == nil || !strings.Contains(logs, fmt.Sprintf(`msg="agent upload accepted" request_id=%s status=%d`, match[1], status)) {
+			t.Errorf("missing matching relay and agent logs for status %d:\n%s", status, logs)
+		}
+	}
+	if !strings.Contains(logs, "reason=body_too_large") {
+		t.Errorf("missing backend failure reason:\n%s", logs)
+	}
+	for _, secret := range []string{testClientToken, testAgentToken, "llm-token", "private-path", "secret-query", "private-payload"} {
+		if strings.Contains(logs, secret) {
+			t.Fatal("request data leaked into logs")
+		}
+	}
+}
+
+func TestRelayQueueCapacity(t *testing.T) {
+	r := newRelay("", "", nil, defaultAppPrefix, defaultControlRoutes(), 1)
+	body, writer := io.Pipe()
+	defer body.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	first := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		r.ServeHTTP(first, httptest.NewRequestWithContext(ctx, http.MethodPost, "/app/test", body))
+		close(done)
+	}()
+	reading := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(writer, "first")
+		reading <- err
+	}()
+	select {
+	case err := <-reading:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("relay did not start reading the first request")
+	}
+
+	extraBody := strings.NewReader("extra")
+	extra := httptest.NewRecorder()
+	r.ServeHTTP(extra, httptest.NewRequest(http.MethodPost, "/app/test", extraBody))
+	if extra.Code != http.StatusServiceUnavailable || extra.Body.String() != "Relay queue is full\n" || extraBody.Len() != len("extra") {
+		t.Fatalf("full queue returned HTTP %d, body %q, with %d unread request bytes", extra.Code, extra.Body, extraBody.Len())
+	}
+
+	writer.Close()
+	select {
+	case <-done:
+		if first.Code != http.StatusServiceUnavailable || first.Body.String() != "No worker became available on the agent\n" {
+			t.Fatalf("queued request returned HTTP %d, body %q", first.Code, first.Body)
+		}
+		if len(r.queueSlots) != 0 {
+			t.Fatal("queue slot was not released after timeout")
+		}
+	case <-ctx.Done():
+		t.Fatal("queued request did not expire")
+	}
+}
+
 func TestParallelStreaming(t *testing.T) {
+	const workers = 33
 	for _, mode := range []string{"plain", "encrypted"} {
 		t.Run(mode, func(t *testing.T) {
 			var cipher *channelCipher
@@ -189,7 +309,7 @@ func TestParallelStreaming(t *testing.T) {
 					fmt.Fprint(w, "data: [DONE]\n\n")
 				case <-r.Context().Done():
 				}
-			}), cipher, defaultWorkers)
+			}), cipher, workers)
 			defer unblock()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -197,8 +317,8 @@ func TestParallelStreaming(t *testing.T) {
 				response *http.Response
 				err      error
 			}
-			first := make(chan started, defaultWorkers)
-			for i := range defaultWorkers {
+			first := make(chan started, workers)
+			for i := range workers {
 				go func() {
 					res, err := clientRequest(ctx, server, http.MethodPost, fmt.Sprintf("/app/v1/stream?id=%d", i),
 						strings.NewReader(`{"stream":true}`))
@@ -214,7 +334,7 @@ func TestParallelStreaming(t *testing.T) {
 				}()
 			}
 			var streams []*http.Response
-			for range defaultWorkers {
+			for range workers {
 				result := <-first
 				if result.response != nil {
 					defer result.response.Body.Close()
@@ -224,14 +344,18 @@ func TestParallelStreaming(t *testing.T) {
 				}
 				streams = append(streams, result.response)
 			}
+			startedWaiting := time.Now()
 			extra, err := clientRequest(ctx, server, http.MethodPost, "/app/v1/stream?id=excess",
 				strings.NewReader(`{"stream":true}`))
 			if err != nil {
 				t.Fatal(err)
 			}
 			extra.Body.Close()
-			if extra.StatusCode != http.StatusServiceUnavailable || calls.Load() != defaultWorkers {
+			if extra.StatusCode != http.StatusServiceUnavailable || calls.Load() != workers {
 				t.Fatalf("overload returned HTTP %d, backend calls %d", extra.StatusCode, calls.Load())
+			}
+			if elapsed := time.Since(startedWaiting); elapsed < queueTimeout {
+				t.Fatalf("overload returned after %s, want at least %s", elapsed, queueTimeout)
 			}
 			unblock()
 			for _, response := range streams {
