@@ -17,6 +17,8 @@ import (
 )
 
 type relay struct {
+	routes      controlRoutes
+	appPrefix   string
 	cipher      *channelCipher
 	agentToken  string
 	clientToken string
@@ -39,8 +41,9 @@ type relayReply struct {
 	finished chan bool
 }
 
-func newRelay(agentToken, clientToken string, cipher *channelCipher) *relay {
+func newRelay(agentToken, clientToken string, cipher *channelCipher, appPrefix string, routes controlRoutes) *relay {
 	return &relay{
+		routes: routes, appPrefix: appPrefix,
 		cipher: cipher, agentToken: agentToken, clientToken: clientToken,
 		waiting: make(chan *relayJob), slots: make(chan struct{}, maxConcurrency),
 	}
@@ -51,11 +54,11 @@ func authorized(request *http.Request, token string) bool {
 }
 
 func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if strings.HasPrefix(req.RequestURI, "/app/") {
+	if strings.HasPrefix(req.RequestURI, r.appPrefix+"/") {
 		r.proxy(w, req)
 		return
 	}
-	if req.Method != http.MethodPost || !strings.HasPrefix(req.URL.Path, "/_soorakh/") {
+	if req.Method != http.MethodPost || !strings.HasPrefix(req.URL.Path, r.routes.prefix+"/") {
 		http.NotFound(w, req)
 		return
 	}
@@ -69,16 +72,16 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		mode = cryptoVersion
 	}
 	if req.Header.Get(versionHeader) != wireVersion || req.Header.Get(cryptoHeader) != mode {
-		http.Error(w, "Agent protocol or encryption mode does not match B", http.StatusConflict)
+		http.Error(w, "Agent protocol or encryption mode does not match the relay", http.StatusConflict)
 		return
 	}
 	switch {
-	case req.URL.Path == pollPath:
+	case req.URL.Path == r.routes.pollPath():
 		r.poll(w, req)
-	case strings.HasPrefix(req.URL.Path, resultPrefix):
-		r.upload(w, req, strings.TrimPrefix(req.URL.Path, resultPrefix), false)
-	case strings.HasPrefix(req.URL.Path, streamPrefix):
-		r.upload(w, req, strings.TrimPrefix(req.URL.Path, streamPrefix), true)
+	case strings.HasPrefix(req.URL.Path, r.routes.resultPrefix()):
+		r.upload(w, req, strings.TrimPrefix(req.URL.Path, r.routes.resultPrefix()), false)
+	case strings.HasPrefix(req.URL.Path, r.routes.streamPrefix()):
+		r.upload(w, req, strings.TrimPrefix(req.URL.Path, r.routes.streamPrefix()), true)
 	default:
 		http.NotFound(w, req)
 	}
@@ -118,7 +121,7 @@ func (r *relay) proxy(w http.ResponseWriter, req *http.Request) {
 	rand.Read(identifier[:])
 	id := hex.EncodeToString(identifier[:])
 	packet, err := encodePacket(requestMetadata{
-		ID: id, Method: req.Method, Target: req.RequestURI[len("/app"):],
+		ID: id, Method: req.Method, Target: req.RequestURI[len(r.appPrefix):],
 		Header: forwardHeaders(req.Header, false),
 	}, body)
 	if err != nil {
@@ -137,7 +140,7 @@ func (r *relay) proxy(w http.ResponseWriter, req *http.Request) {
 	select {
 	case r.waiting <- job:
 	case <-timer.C:
-		http.Error(w, "No worker became available on A", http.StatusServiceUnavailable)
+		http.Error(w, "No worker became available on the agent", http.StatusServiceUnavailable)
 		return
 	case <-jobCtx.Done():
 		return
@@ -147,7 +150,7 @@ func (r *relay) proxy(w http.ResponseWriter, req *http.Request) {
 	select {
 	case reply = <-job.reply:
 	case <-timer.C:
-		http.Error(w, "No response from A before the deadline", http.StatusGatewayTimeout)
+		http.Error(w, "No response from the agent before the deadline", http.StatusGatewayTimeout)
 		return
 	case <-jobCtx.Done():
 		return

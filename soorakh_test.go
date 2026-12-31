@@ -34,7 +34,7 @@ func TestOptionalRelayTokens(t *testing.T) {
 		{"accept client token", testAgentToken, testClientToken, testClientToken, http.StatusUnauthorized, http.StatusNotImplemented},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			handler := newRelay(tc.agentToken, tc.clientToken, nil)
+			handler := newRelay(tc.agentToken, tc.clientToken, nil, defaultAppPrefix, defaultControlRoutes())
 			for path, want := range map[string]int{"/_soorakh/unknown": tc.agentStatus, "/app/test": tc.clientStatus} {
 				request := httptest.NewRequest(http.MethodPost, path, nil)
 				request.Header.Set(versionHeader, wireVersion)
@@ -63,7 +63,7 @@ func testCipher(t *testing.T, value byte) *channelCipher {
 
 func testRelay(t *testing.T, cipher *channelCipher) *httptest.Server {
 	t.Helper()
-	server := httptest.NewUnstartedServer(newRelay(testAgentToken, testClientToken, cipher))
+	server := httptest.NewUnstartedServer(newRelay(testAgentToken, testClientToken, cipher, defaultAppPrefix, defaultControlRoutes()))
 	if cipher != nil {
 		server.EnableHTTP2 = true
 		server.StartTLS()
@@ -77,7 +77,8 @@ func testRelay(t *testing.T, cipher *channelCipher) *httptest.Server {
 func testAgent(server *httptest.Server, backend string, cipher *channelCipher) *agent {
 	trust := server.Client().Transport.(*http.Transport).TLSClientConfig
 	return &agent{
-		relay: server.URL, backend: backend, token: testAgentToken, cipher: cipher,
+		routes: defaultControlRoutes(),
+		relay:  server.URL, backend: backend, token: testAgentToken, cipher: cipher,
 		local: newHTTPClient(nil), control: newHTTPClient(trust),
 	}
 }

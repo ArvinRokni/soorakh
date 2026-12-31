@@ -6,7 +6,6 @@ Soorakh درخواست‌های HTTP را از طریق یک واسط عمومی
 
 ```text
 Client ── HTTP request ──> Relay <── outbound polling ── Agent
-  C                          B                           A
                                                          │
                                                          └──> Private HTTP service
 ```
@@ -45,13 +44,51 @@ curl --fail-with-body -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" \
 
 پس از آزمایش، با `kill "$agent_pid" "$relay_pid"` هر دو فرایند را متوقف کنید.
 
+### HTTP محلی با سرویس نمونه
+
+سرویس نمونه را در ترمینالی جدا اجرا کنید و برای این مثال و مثال HTTPS بعدی روشن نگه دارید.
+
+```sh
+demo_dir=$(mktemp -d)
+printf 'soorakh-ok\n' > "$demo_dir/health"
+python3 -m http.server 8080 --bind 127.0.0.1 --directory "$demo_dir"
+```
+
+مراحل راه‌اندازی سریع بالا را در ترمینال دیگری اجرا کنید. درخواست به `/app/health` باید `soorakh-ok` را برگرداند. پیش از تغییر سناریو، واسط و عامل را متوقف کنید.
+
+### HTTPS محلی با گواهی خودامضا
+
+در حالی که سرویس نمونه روی پورت 8080 فعال است، دستورات زیر را از ریشهٔ مخزن اجرا کنید.
+
+```sh
+tls_dir=$(mktemp -d)
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -subj '/CN=localhost' -addext 'subjectAltName=IP:127.0.0.1' \
+  -keyout "$tls_dir/key.pem" -out "$tls_dir/cert.pem"
+export SOORAKH_AGENT_TOKEN="$(openssl rand -hex 32)"
+export SOORAKH_CLIENT_TOKEN="$(openssl rand -hex 32)"
+./soorakh relay --port 8443 --cert "$tls_dir/cert.pem" --key "$tls_dir/key.pem" &
+relay_pid=$!
+./soorakh agent https://127.0.0.1:8443 --relay-ca "$tls_dir/cert.pem" \
+  --backend http://127.0.0.1:8080 &
+agent_pid=$!
+```
+
+پس از راه‌اندازی واسط و اتصال عامل، دستور زیر را در همان ترمینال اجرا کنید. پاسخ مورد انتظار `soorakh-ok` است. در پایان، سرویس نمونه را با Ctrl+C متوقف کنید.
+
+```sh
+curl --fail-with-body --cacert "$tls_dir/cert.pem" \
+  -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" https://127.0.0.1:8443/app/health
+kill "$agent_pid" "$relay_pid"
+```
+
 ## مرجع خط فرمان
 
-| فرمان | نام کوتاه | نقش |
-| --- | --- | --- |
-| `soorakh agent RELAY_URL [flags]` | `a` | از طریق اتصال خروجی از واسط درخواست می‌گیرد و آن را به سرویس محلی می‌فرستد. دقیقاً یک آدرس واسط لازم است. فلگ‌ها می‌توانند پیش از آدرس هم بیایند. |
-| `soorakh relay [flags]` | `b` | درخواست‌های کلاینت را در مسیرهای زیر `/app/` دریافت می‌کند و به عامل می‌سپارد. آرگومان موقعیتی نمی‌پذیرد. |
-| `soorakh` | | اجرای بدون آرگومان، راهنمای عمومی را نمایش می‌دهد. |
+| فرمان | نقش |
+| --- | --- |
+| `soorakh agent RELAY_URL [flags]` | از طریق اتصال خروجی از واسط درخواست می‌گیرد و آن را به سرویس محلی می‌فرستد. دقیقاً یک آدرس واسط لازم است. فلگ‌ها می‌توانند پیش از آدرس هم بیایند. |
+| `soorakh relay [flags]` | درخواست‌های کلاینت را در مسیرهای زیر `/app/` دریافت می‌کند و به عامل می‌سپارد. آرگومان موقعیتی نمی‌پذیرد. |
+| `soorakh` | اجرای بدون آرگومان، راهنمای عمومی را نمایش می‌دهد. |
 
 | فرمان | فلگ یا آرگومان | پیش‌فرض | توضیح |
 | --- | --- | --- | --- |
@@ -76,6 +113,21 @@ curl --fail-with-body -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" \
 | `SOORAKH_AGENT_TOKEN` | عامل و واسط | مقدار یکسان را روی هر دو تنظیم کنید. عامل آن را در هدر `X-Soorakh-Token` می‌فرستد و واسط آن را در مسیرهای عامل بررسی می‌کند. | مسیرهای عامل بدون توکن درخواست می‌پذیرند. |
 | `SOORAKH_CLIENT_TOKEN` | واسط | کلاینت مقدار متناظر را در هدر `X-Soorakh-Token` درخواست‌های `/app/` می‌فرستد. اگر هر دو توکن تنظیم شده‌اند، مقدارشان باید متفاوت باشد. | مسیر `/app/` بدون توکن درخواست می‌پذیرد. |
 | `SOORAKH_CRYPTO_KEY` | عامل و واسط | کلید هگزادسیمال ۶۴ نویسه‌ای یکسان را روی هر دو تنظیم کنید. رمزگذاری لایهٔ برنامه فعال می‌شود و آدرس واسط در عامل باید HTTPS باشد. | رمزگذاری لایهٔ برنامه غیرفعال است. روی عامل هم متغیر را تنظیم نکنید. |
+
+### مسیرهای سفارشی
+
+فلگ `--app-prefix` روی واسط، پیشوند مسیر کلاینت را تعیین می‌کند. پیشوند کنترلی و نام اندپوینت‌ها را روی واسط و عامل یکسان تنظیم کنید. مقادیر پیش‌فرض به‌ترتیب `/app`، `/_soorakh`، `poll`، `result` و `stream` هستند.
+
+```sh
+./soorakh relay --port 8081 --app-prefix /api/gateway --control-prefix /ops/channel \
+  --poll-endpoint fetch --result-endpoint reply --stream-endpoint events &
+./soorakh agent http://127.0.0.1:8081 --backend http://127.0.0.1:8080 \
+  --control-prefix /ops/channel --poll-endpoint fetch --result-endpoint reply --stream-endpoint events &
+curl --fail-with-body -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" \
+  http://127.0.0.1:8081/api/gateway/health
+```
+
+پیشوندها با `/` شروع می‌شوند، اسلش پایانی ندارند و نباید هم‌پوشانی داشته باشند. نام اندپوینت‌ها باید متفاوت و تک‌بخشی باشند. هر بخش می‌تواند شامل حروف انگلیسی، رقم، زیرخط و خط تیره باشد. اگر از پراکسی معکوس استفاده می‌کنید، هر دو پیشوند را عبور دهید و قواعد بافرینگ را با مسیرهای جدید هماهنگ کنید.
 
 ### حالت‌های اتصال
 
@@ -107,6 +159,27 @@ curl --fail-with-body -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" \
 اگر گواهی خودامضا دارید، گزینهٔ `--relay-ca relay-cert.pem` را به عامل و گزینهٔ `--cacert relay-cert.pem` را به curl بدهید. از گواهی عمومی استفاده کنید. نام میزبان یا IP در آدرس باید در بخش Subject Alternative Name گواهی ثبت شده باشد.
 
 برای فعال‌کردن رمزگذاری در لایهٔ برنامه علاوه بر HTTPS، با `openssl rand -hex 32` یک کلید بسازید. مقدار یکسان `SOORAKH_CRYPTO_KEY` را روی عامل و واسط تنظیم کنید و هر دو را دوباره راه بیندازید. Soorakh داده‌های درخواست و پاسخ را در اتصال بین عامل و واسط با XChaCha20-Poly1305 رمزگذاری و احراز اصالت می‌کند. واسط می‌تواند داده‌های عبوری را بخواند.
+
+### میزبان‌های جدا با TLS روی پراکسی معکوس
+
+روی میزبان واسط هر دو توکن را تنظیم کنید و واسط را روی loopback اجرا کنید. پراکسی معکوس همان میزبان را طوری تنظیم کنید که `https://relay.example.com` را ارائه کند و همهٔ مسیرها را بدون بازنویسی به `http://127.0.0.1:8081` بفرستد.
+
+```sh
+./soorakh relay --listen 127.0.0.1 --port 8081
+```
+
+روی میزبان خصوصی همان `SOORAKH_AGENT_TOKEN` را تنظیم کنید و عامل را کنار سرویس مقصد اجرا کنید.
+
+```sh
+./soorakh agent https://relay.example.com --backend http://127.0.0.1:8080
+```
+
+از کلاینتی که `SOORAKH_CLIENT_TOKEN` در آن تنظیم شده، مسیر `/health` را بررسی کنید. نام عمومی واقعی و مسیری را که سرویس مقصد ارائه می‌کند جایگزین کنید.
+
+```sh
+curl --fail-with-body -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" \
+  https://relay.example.com/app/health
+```
 
 ## پاسخ جریانی از API سازگار با OpenAI
 

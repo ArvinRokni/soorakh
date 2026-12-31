@@ -67,28 +67,27 @@ func relayCertificates(path string) (*tls.Config, error) {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stderr, "Usage: soorakh agent RELAY_URL [--backend URL] [--concurrency N] [--relay-ca PEM]")
-		fmt.Fprintln(os.Stderr, "       soorakh relay [--listen ADDRESS] [--port PORT] [--cert PEM --key PEM]")
+		fmt.Fprintln(os.Stderr, "Usage: soorakh agent RELAY_URL [--backend URL] [--concurrency N] [flags]")
+		fmt.Fprintln(os.Stderr, "       soorakh relay [flags]")
 		return nil
 	}
 	role, args := args[0], args[1:]
-	switch role {
-	case "a":
-		role = "agent"
-	case "b":
-		role = "relay"
-	}
 	options := flag.NewFlagSet("soorakh "+role, flag.ContinueOnError)
+	routes := defaultControlRoutes()
+	routes.registerFlags(options)
 	switch role {
 	case "agent":
 		backend := options.String("backend", "http://127.0.0.1:8080", "local HTTP(S) backend origin")
-		workers := options.Int("concurrency", defaultWorkers, "maximum simultaneous requests on A")
+		workers := options.Int("concurrency", defaultWorkers, "maximum simultaneous requests handled by the agent")
 		ca := options.String("relay-ca", "", "PEM certificate trusted for the HTTPS relay")
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			// Accept the existing RELAY_URL-before-options command line.
 			args = append(append([]string(nil), args[1:]...), args[0])
 		}
 		if err := options.Parse(args); err != nil {
+			return err
+		}
+		if err := routes.validate(); err != nil {
 			return err
 		}
 		if options.NArg() != 1 || *workers < 1 || *workers > maxConcurrency {
@@ -114,16 +113,23 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		a := &agent{
-			relay: relayURL, backend: backendURL, token: agentToken, cipher: cipher,
+			routes: routes, relay: relayURL, backend: backendURL, token: agentToken, cipher: cipher,
 			control: newHTTPClient(trust), local: newHTTPClient(nil),
 		}
 		return a.run(ctx, *workers)
 	case "relay":
+		appPrefix := options.String("app-prefix", defaultAppPrefix, "public forwarding path prefix")
 		address := options.String("listen", "127.0.0.1", "listen address")
 		port := options.Int("port", 8080, "listen port")
 		cert := options.String("cert", "", "HTTPS certificate chain in PEM format")
 		key := options.String("key", "", "HTTPS private key in PEM format")
 		if err := options.Parse(args); err != nil {
+			return err
+		}
+		if err := routes.validate(); err != nil {
+			return err
+		}
+		if err := validateAppPrefix(*appPrefix, routes.prefix); err != nil {
 			return err
 		}
 		if options.NArg() != 0 || *port < 1 || *port > 65535 || (*cert == "") != (*key == "") {
@@ -139,7 +145,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		server := &http.Server{
 			Addr:              net.JoinHostPort(*address, strconv.Itoa(*port)),
-			Handler:           newRelay(agentToken, clientToken, cipher),
+			Handler:           newRelay(agentToken, clientToken, cipher, *appPrefix, routes),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    128 << 10,

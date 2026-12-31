@@ -17,9 +17,10 @@ import (
 	"time"
 )
 
-var errAgentConfiguration = errors.New("B rejected the agent token, protocol, encryption key, or encryption mode")
+var errAgentConfiguration = errors.New("The relay rejected the agent token, protocol, encryption key, or encryption mode")
 
 type agent struct {
+	routes  controlRoutes
 	cipher  *channelCipher
 	relay   string
 	backend string
@@ -132,7 +133,7 @@ func (a *agent) poll(ctx context.Context) ([]byte, error) {
 		rand.Read(challenge)
 		proof = a.cipher.seal(challenge, []byte(pollProof))
 	}
-	response, err := a.post(ctx, pollPath, bytes.NewReader(proof))
+	response, err := a.post(ctx, a.routes.pollPath(), bytes.NewReader(proof))
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +165,7 @@ func (a *agent) process(ctx context.Context) error {
 	if err != nil || !strings.HasPrefix(job.Target, "/") || strings.Contains(job.Target, "#") ||
 		resource.IsAbs() || resource.Host != "" ||
 		len(job.ID) != 32 || !isHex(job.ID) || body.Len() > maxBody {
-		return errors.New("invalid request from B")
+		return errors.New("invalid request from the relay")
 	}
 	localCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -217,7 +218,7 @@ func (a *agent) sendResult(ctx context.Context, id string, metadata responseMeta
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	response, err := a.post(ctx, resultPrefix+id, bytes.NewReader(a.cipher.seal(packet, []byte(resultReply+id))))
+	response, err := a.post(ctx, a.routes.resultPrefix()+id, bytes.NewReader(a.cipher.seal(packet, []byte(resultReply+id))))
 	if err != nil {
 		return err
 	}
@@ -243,7 +244,7 @@ func (a *agent) sendStream(ctx context.Context, id string, metadata responseMeta
 		}()
 		upload = reader
 	}
-	response, err := a.post(ctx, streamPrefix+id, upload)
+	response, err := a.post(ctx, a.routes.streamPrefix()+id, upload)
 	if err != nil {
 		return err
 	}
