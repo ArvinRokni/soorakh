@@ -45,11 +45,50 @@ curl --fail-with-body -H "X-Soorakh-Token: $SOORAKH_CLIENT_TOKEN" \
 
 Stop the two processes with `kill "$agent_pid" "$relay_pid"` when you're done.
 
+## Command-line reference
+
+| Command | Alias | Role |
+| --- | --- | --- |
+| `soorakh agent RELAY_URL [flags]` | `a` | Polls the relay over an outbound connection and forwards requests to the local backend. Supply exactly one relay URL. The flags may also precede the URL. |
+| `soorakh relay [flags]` | `b` | Listens for client requests under `/app/` and passes them to the agent. Takes no positional arguments. |
+| `soorakh` | | Prints the general usage help when run without arguments. |
+
+| Command | Flag or argument | Default | Description |
+| --- | --- | --- | --- |
+| All | `-h`, `--help` | | Prints general usage before a command or command-specific help after `agent` or `relay`. |
+| `agent` | `RELAY_URL` | Required | Relay origin, for example `https://relay.example.com:8443`. An HTTP(S) origin accepts a hostname or IP and optional port and trailing slash. Paths, credentials, query strings and fragments are invalid. |
+| `agent` | `--backend URL` | `http://127.0.0.1:8080` | Origin of the service to forward requests to. Uses the same HTTP(S) origin rules as `RELAY_URL`. |
+| `agent` | `--concurrency N` | `8` | Maximum number of requests the agent handles concurrently. Accepts integers from `1` through `32`. |
+| `agent` | `--relay-ca PEM` | System trust store | Uses the specified PEM certificate file as the agent's trust roots for the relay connection. The URL must use HTTPS, and the certificate must match its hostname or IP. |
+| `relay` | `--listen ADDRESS` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to listen on all IPv4 interfaces. |
+| `relay` | `--port PORT` | `8080` | Listening port. Accepts integers from `1` through `65535`. |
+| `relay` | `--cert PEM` | Unset | Path to the PEM certificate chain for HTTPS. Supply it together with `--key`. |
+| `relay` | `--key PEM` | Unset | Path to the PEM private key matching the certificate. Supply it together with `--cert`. |
+
+Flags that take a value accept both `--port 8443` and `--port=8443` forms. A single leading dash also works, for example `-port 8443`.
+
+### Environment variables
+
+All three variables are optional. An explicitly empty value is invalid. Tokens must contain at least 32 characters using only ASCII letters, digits, `-` or `_`.
+
+| Variable | Set on | When set | When unset on the relay |
+| --- | --- | --- | --- |
+| `SOORAKH_AGENT_TOKEN` | Agent and relay | Set the same token on both. The agent sends it as `X-Soorakh-Token` and the relay checks it on agent endpoints. | Agent endpoints accept requests without a token. |
+| `SOORAKH_CLIENT_TOKEN` | Relay | Clients send the matching value as `X-Soorakh-Token` on requests to `/app/`. Use a different value from the agent token when both are configured. | `/app/` accepts requests without a token. |
+| `SOORAKH_CRYPTO_KEY` | Agent and relay | Set the same 64-character hexadecimal key on both. Enables application-layer encryption and requires an HTTPS relay URL on the agent. | Application-layer encryption is disabled. Leave the variable unset on the agent as well. |
+
+### Connection modes
+
+| Mode | Relay configuration | Agent configuration |
+| --- | --- | --- |
+| Direct HTTP | Omit `--cert` and `--key`. | Use an `http://` relay URL. |
+| Direct HTTPS | Supply both `--cert` and `--key`. | Use an `https://` relay URL. Supply `--relay-ca` if the relay's certificate needs a custom trust root. |
+| HTTPS through a reverse proxy | Run the relay over HTTP on loopback and terminate TLS at the proxy. | Use the proxy's `https://` URL. |
+| HTTPS with application-layer encryption | Use direct or proxied HTTPS and set `SOORAKH_CRYPTO_KEY`. | Use an `https://` URL and set the same key. Encryption applies to the agent–relay connection. |
+
 ## Deploy with HTTPS
 
-Each token is optional. If `SOORAKH_AGENT_TOKEN` is unset on the relay, its agent endpoints accept requests without a token. If `SOORAKH_CLIENT_TOKEN` is unset on the relay, `/app/` accepts requests without a token. An explicitly empty value is invalid.
-
-Set `SOORAKH_AGENT_TOKEN` on the relay and agent hosts. Set a separate `SOORAKH_CLIENT_TOKEN` on the relay and client hosts. Each token must be at least 32 characters and use only letters, digits, `-`, or `_`.
+For a public relay, configure both tokens using the environment variable table above.
 
 Start the relay with a certificate valid for its public hostname.
 
@@ -72,6 +111,11 @@ To enable application-layer encryption in addition to HTTPS, generate a key with
 ## OpenAI-compatible streaming
 
 Point `--backend` at the API's origin, for example `http://127.0.0.1:8000`. Set the client's base URL to `https://relay.example.com:8443/app/v1` and send `X-Soorakh-Token` alongside the API's own `Authorization` header.
+
+| Model configuration | How it works |
+| --- | --- |
+| Available models | The backend determines which model IDs are available. If it exposes `GET /v1/models`, query it through the relay at `GET /app/v1/models`. |
+| Model selection | Replace `YOUR_MODEL` with a model ID accepted by the backend. Soorakh forwards the request body with the supplied `model` value. |
 
 ```sh
 curl -N https://relay.example.com:8443/app/v1/chat/completions \
