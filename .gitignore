@@ -1,0 +1,13 @@
+/.idea/
+*.iml
+/.vscode/
+/dist/
+/out/
+/soorakh
+/soorakh.exe
+*.test
+/coverage.out
+.env
+.env.*
+*.pem
+*.key
