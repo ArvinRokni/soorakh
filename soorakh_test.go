@@ -20,6 +20,38 @@ const (
 	testClientToken = "cccccccccccccccccccccccccccccccc"
 )
 
+func TestOptionalRelayTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name, agentToken, clientToken, header string
+		agentStatus, clientStatus             int
+	}{
+		{"neither", "", "", "", http.StatusNotFound, http.StatusNotImplemented},
+		{"agent only", testAgentToken, "", "", http.StatusUnauthorized, http.StatusNotImplemented},
+		{"client only", "", testClientToken, "", http.StatusNotFound, http.StatusUnauthorized},
+		{"ignore header without token", "", "", "wrong", http.StatusNotFound, http.StatusNotImplemented},
+		{"reject wrong header", testAgentToken, testClientToken, "wrong", http.StatusUnauthorized, http.StatusUnauthorized},
+		{"accept agent token", testAgentToken, testClientToken, testAgentToken, http.StatusNotFound, http.StatusUnauthorized},
+		{"accept client token", testAgentToken, testClientToken, testClientToken, http.StatusUnauthorized, http.StatusNotImplemented},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newRelay(tc.agentToken, tc.clientToken, nil)
+			for path, want := range map[string]int{"/_soorakh/unknown": tc.agentStatus, "/app/test": tc.clientStatus} {
+				request := httptest.NewRequest(http.MethodPost, path, nil)
+				request.Header.Set(versionHeader, wireVersion)
+				request.Header.Set("Upgrade", "test")
+				if tc.header != "" {
+					request.Header.Set(tokenHeader, tc.header)
+				}
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				if response.Code != want {
+					t.Errorf("%s got status %d, want %d", path, response.Code, want)
+				}
+			}
+		})
+	}
+}
+
 func testCipher(t *testing.T, value byte) *channelCipher {
 	t.Helper()
 	cipher, err := newChannelCipher(bytes.Repeat([]byte{value}, 32))

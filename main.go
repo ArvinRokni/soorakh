@@ -133,8 +133,8 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		clientToken := os.Getenv("SOORAKH_CLIENT_TOKEN")
-		if !validToken.MatchString(clientToken) || clientToken == agentToken {
+		clientToken, present := os.LookupEnv("SOORAKH_CLIENT_TOKEN")
+		if present && (!validToken.MatchString(clientToken) || clientToken == agentToken) {
 			return errors.New("set SOORAKH_CLIENT_TOKEN to a separate URL-safe token of at least 32 characters")
 		}
 		server := &http.Server{
@@ -153,8 +153,8 @@ func run(ctx context.Context, args []string) error {
 }
 
 func agentSettings() (string, *channelCipher, error) {
-	token := os.Getenv("SOORAKH_AGENT_TOKEN")
-	if !validToken.MatchString(token) {
+	token, present := os.LookupEnv("SOORAKH_AGENT_TOKEN")
+	if present && !validToken.MatchString(token) {
 		return "", nil, errors.New("set SOORAKH_AGENT_TOKEN to a URL-safe token of at least 32 characters")
 	}
 	cipher, err := loadCipher()

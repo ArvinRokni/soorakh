@@ -47,7 +47,7 @@ func newRelay(agentToken, clientToken string, cipher *channelCipher) *relay {
 }
 
 func authorized(request *http.Request, token string) bool {
-	return subtle.ConstantTimeCompare([]byte(request.Header.Get(tokenHeader)), []byte(token)) == 1
+	return token == "" || subtle.ConstantTimeCompare([]byte(request.Header.Get(tokenHeader)), []byte(token)) == 1
 }
 
 func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {

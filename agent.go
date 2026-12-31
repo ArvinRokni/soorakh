@@ -96,7 +96,9 @@ func (a *agent) post(ctx context.Context, path string, body io.Reader) (*http.Re
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set(tokenHeader, a.token)
+	if a.token != "" {
+		request.Header.Set(tokenHeader, a.token)
+	}
 	request.Header.Set(versionHeader, wireVersion)
 	if a.cipher != nil {
 		request.Header.Set(cryptoHeader, cryptoVersion)
